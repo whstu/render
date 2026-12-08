@@ -110,6 +110,14 @@ jobs:
 
           echo "渲染耗时：${HOURS}小时${MINUTES}分${SECONDS}秒"
 
+
+      - name: Find rendered output for upload
+        if: env.USE_DEFAULT_OUTPUT == 'true'
+        run: |
+          OUTPUT_FILE=$(find . -type f \( -name '*.png' -o -name '*.exr' -o -name '*.jpg' \) -newer render.blend | head -n 1)
+          if [ -n "$OUTPUT_FILE" ]; then
+            echo "RELEASE_FILE=$OUTPUT_FILE" >> "$GITHUB_ENV"
+          fi
       # =========================================================
       # 5. 发布 Release
       # =========================================================
@@ -122,4 +130,4 @@ jobs:
             Commit ${{ github.sha }}
             耗时：${{ env.DURATION_TEXT }}
           files: |
-            ${{ env.OUTPUT_NAME }}
+            ${{ env.USE_DEFAULT_OUTPUT == 'true' && env.RELEASE_FILE || env.OUTPUT_NAME }}
