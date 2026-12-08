@@ -28,10 +28,32 @@ jobs:
       - name: Extract Blender from multi-part archive
         run: |
           chmod +x ./7z2606/7zz
-          # 分片压缩包必须从第一个分片 .001 开始解压，7zz 会自动识别同目录后续分片
+          # 第一步：合并分片并解压 xz 层
           ./7z2606/7zz x ./blender530/blender-5.3.0-linux-x64.tar.xz.001 \
             -o./blender530 \
             -y
+
+          echo "---- 解压后目录内容 ----"
+          ls -la ./blender530
+
+          # 第二步：如果出现 .tar 文件，再次解压 tar 层
+          find ./blender530 -maxdepth 1 -type f -name '*.tar' | while read -r tarfile; do
+            echo "解压 tar 文件: $tarfile"
+            tar -xf "$tarfile" -C ./blender530
+          done
+
+          # 第三步：动态查找 blender 可执行文件
+          BLENDER_BIN=$(find ./blender530 -type f -name blender | head -n 1)
+          if [ -z "$BLENDER_BIN" ]; then
+            echo "未找到 blender 可执行文件，目录树如下："
+            find ./blender530 -maxdepth 3 | head -n 50
+            exit 1
+          fi
+
+          # 解压后可能丢失执行权限，补上
+          chmod +x "$BLENDER_BIN"
+          echo "找到 blender: $BLENDER_BIN"
+          echo "BLENDER_BIN=$BLENDER_BIN" >> "$GITHUB_ENV"
 
       # =========================================================
       # 3. 从 output.txt 第一行读取输出文件名
@@ -69,13 +91,11 @@ jobs:
           RENDER_START_HUMAN=$(date +'%y%m%d %H:%M:%S')
 
           if [ "$USE_DEFAULT_OUTPUT" = "true" ]; then
-            # DEFAULT：不传 -o，使用 render.blend 文件内的输出位置
             echo "输出模式：DEFAULT（使用 blend 文件内的输出路径）"
-            ./blender530/blender -b ./render.blend -E CYCLES -- --cycles-device CPU
+            "$BLENDER_BIN" -b ./render.blend -E CYCLES -- --cycles-device CPU
           else
-            # 使用 output.txt 中指定的文件名
             echo "输出文件：$OUTPUT_NAME"
-            ./blender530/blender -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" -- --cycles-device CPU
+            "$BLENDER_BIN" -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" -- --cycles-device CPU
           fi
 
           END_TS=$(date +%s)
