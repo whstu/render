@@ -25,7 +25,7 @@ jobs:
       # =========================================================
       # 2. 用 7zz 解压 Blender 分片压缩包到 ./blender530
       # =========================================================
-      - name: Extract Blender from multi-part archive
+      - name: 解压Blender 5.3
         run: |
           chmod +x ./7z2606/7zz
           # 第一步：合并分片并解压 xz 层
@@ -58,7 +58,7 @@ jobs:
       # =========================================================
       # 3. 从 output.txt 第一行读取输出文件名
       # =========================================================
-      - name: Read output filename
+      - name: 读取output.txt
         id: prepare
         run: |
           if [ -f ./output.txt ]; then
@@ -84,7 +84,7 @@ jobs:
       # =========================================================
       # 4. 用 Blender 进行 CPU Cycles 渲染
       # =========================================================
-      - name: Render with Blender (Cycles, CPU)
+      - name: RENDER!!!
         id: render
         run: |
           START_TS=$(date +%s)
@@ -121,7 +121,7 @@ jobs:
       # =========================================================
       # 5. 发布 Release
       # =========================================================
-      - name: Create GitHub Release
+      - name: 发布Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: render-${{ env.RENDER_START_HUMAN }}-${{ github.run_id }}
