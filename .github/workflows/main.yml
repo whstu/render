@@ -1,0 +1,105 @@
+name: RENDER
+
+on:
+  workflow_dispatch:        # 手动触发，避免每次 push 都发布 Release
+  # push:                   # 如需自动触发，取消注释并配置分支
+  #   branches: [ main ]
+
+permissions:
+  contents: write           # 发布 Release 需要写权限
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+
+    steps:
+      # =========================================================
+      # 1. 从 whstu/render 拉取文件
+      # =========================================================
+      - name: Checkout whstu/render
+        uses: actions/checkout@v4
+        with:
+          repository: whstu/render
+          path: .            # 检出到当前工作目录，保持 ./7z2606、./blender530 等相对路径不变
+
+      # =========================================================
+      # 2. 用 7zz 解压 Blender 分片压缩包到 ./blender530
+      # =========================================================
+      - name: Extract Blender from multi-part archive
+        run: |
+          chmod +x ./7z2606/7zz
+          # 分片压缩包必须从第一个分片 .001 开始解压，7zz 会自动识别同目录后续分片
+          ./7z2606/7zz x ./blender530/blender-5.3.0-linux-x64.tar.xz.001 \
+            -o./blender530 \
+            -y
+
+      # =========================================================
+      # 3. 从 output.txt 第一行读取输出文件名
+      # =========================================================
+      - name: Read output filename
+        id: prepare
+        run: |
+          if [ -f ./output.txt ]; then
+            OUTPUT_NAME=$(head -n 1 ./output.txt | tr -d '\r' | xargs)
+          else
+            OUTPUT_NAME="DEFAULT"
+          fi
+
+          if [ -z "$OUTPUT_NAME" ]; then
+            OUTPUT_NAME="DEFAULT"
+          fi
+
+          echo "OUTPUT_NAME=$OUTPUT_NAME" >> "$GITHUB_ENV"
+
+          if [ "$OUTPUT_NAME" = "DEFAULT" ]; then
+            echo "USE_DEFAULT_OUTPUT=true" >> "$GITHUB_ENV"
+          else
+            echo "USE_DEFAULT_OUTPUT=false" >> "$GITHUB_ENV"
+          fi
+
+          echo "读取到的输出文件名：$OUTPUT_NAME"
+
+      # =========================================================
+      # 4. 用 Blender 进行 CPU Cycles 渲染
+      # =========================================================
+      - name: Render with Blender (Cycles, CPU)
+        id: render
+        run: |
+          START_TS=$(date +%s)
+          RENDER_START_HUMAN=$(date +'%y%m%d %H:%M:%S')
+
+          if [ "$USE_DEFAULT_OUTPUT" = "true" ]; then
+            # DEFAULT：不传 -o，使用 render.blend 文件内的输出位置
+            echo "输出模式：DEFAULT（使用 blend 文件内的输出路径）"
+            ./blender530/blender -b ./render.blend -E CYCLES -- --cycles-device CPU
+          else
+            # 使用 output.txt 中指定的文件名
+            echo "输出文件：$OUTPUT_NAME"
+            ./blender530/blender -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" -- --cycles-device CPU
+          fi
+
+          END_TS=$(date +%s)
+          DURATION=$((END_TS - START_TS))
+
+          HOURS=$((DURATION / 3600))
+          MINUTES=$(((DURATION % 3600) / 60))
+          SECONDS=$((DURATION % 60))
+
+          echo "DURATION_TEXT=${HOURS}小时${MINUTES}分${SECONDS}秒" >> "$GITHUB_ENV"
+          echo "RENDER_START_HUMAN=$RENDER_START_HUMAN" >> "$GITHUB_ENV"
+
+          echo "渲染耗时：${HOURS}小时${MINUTES}分${SECONDS}秒"
+
+      # =========================================================
+      # 5. 发布 Release
+      # =========================================================
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: render-${{ env.RENDER_START_HUMAN }}-${{ github.run_id }}
+          name: "${{ env.OUTPUT_NAME }} (${{ env.RENDER_START_HUMAN }})"
+          body: |
+            Commit ${{ github.sha }}
+            耗时：${{ env.DURATION_TEXT }}
+          files: |
+            ${{ env.OUTPUT_NAME }}
