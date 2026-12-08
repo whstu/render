@@ -92,10 +92,10 @@ jobs:
 
           if [ "$USE_DEFAULT_OUTPUT" = "true" ]; then
             echo "输出模式：DEFAULT（使用 blend 文件内的输出路径）"
-            "$BLENDER_BIN" -b ./render.blend -E CYCLES -- --cycles-device CPU
+            "$BLENDER_BIN" -b ./render.blend -E CYCLES -f 1 -- --cycles-device CPU
           else
             echo "输出文件：$OUTPUT_NAME"
-            "$BLENDER_BIN" -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" -- --cycles-device CPU
+            "$BLENDER_BIN" -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" -f 1 -- --cycles-device CPU
           fi
 
           END_TS=$(date +%s)
