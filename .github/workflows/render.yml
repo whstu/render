@@ -196,18 +196,29 @@ jobs:
           chmod +x "$BLENDER_BIN"
           echo "BLENDER_BIN=$BLENDER_BIN" >> "$GITHUB_ENV"
 
-      # 统一输出 PNG 序列（便于分片直接拼接），-s/-e 限制在本次分片内
+      # 关键：-f / -a 是"立即开始渲染"的开关，-o / -F / -s / -e 必须全部写在它前面，
+      # 否则 Blender 会用 blend 文件里自带的输出路径，帧就落到别处去了。
       - name: 渲染帧区间 ${{ matrix.start }} - ${{ matrix.end }}
         run: |
           START_TS=$(date +%s)
           mkdir -p ./frames
           "$BLENDER_BIN" -b ./render.blend -E CYCLES \
-            -s ${{ matrix.start }} -e ${{ matrix.end }} -a \
+            -s ${{ matrix.start }} -e ${{ matrix.end }} \
             -o "$PWD/frames/frame_####" -F PNG \
+            -a \
             -- --cycles-device CPU
           END_TS=$(date +%s)
           echo "本分片耗时：$((END_TS - START_TS)) 秒"
-          ls ./frames | wc -l
+
+          COUNT=$(find ./frames -maxdepth 1 -type f -name '*.png' | wc -l)
+          EXPECT=$(( ${{ matrix.end }} - ${{ matrix.start }} + 1 ))
+          echo "本分片产出 $COUNT 帧，期望 $EXPECT 帧"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "没有生成任何帧，说明输出路径没有生效或渲染被跳过。排查线索："
+            echo "--- 比 render.blend 更新的图片文件 ---"
+            find . -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.exr' \) -newer render.blend | head -n 20
+            exit 1
+          fi
 
       - name: 上传分片帧
         uses: actions/upload-artifact@v4
@@ -234,11 +245,15 @@ jobs:
 
       - name: 核对帧数
         run: |
-          COUNT=$(ls frames/*.png | wc -l)
+          COUNT=$(find frames -type f -name '*.png' | wc -l)
           EXPECT=$(( ${{ needs.prepare.outputs.end_frame }} - ${{ needs.prepare.outputs.start_frame }} + 1 ))
           echo "收到 $COUNT 帧，期望 $EXPECT 帧"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "一帧都没有，检查 render job 的渲染产物"
+            exit 1
+          fi
           if [ "$COUNT" -ne "$EXPECT" ]; then
-            echo "帧数不匹配，可能某个分片失败"
+            echo "帧数不匹配，可能某个分片失败或帧区间重叠"
             exit 1
           fi
 
