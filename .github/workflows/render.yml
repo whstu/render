@@ -1,7 +1,16 @@
-name: RENDER Picture
+name: RENDER
 
 on:
   workflow_dispatch:        # 手动触发，避免每次 push 都发布 Release
+    inputs:
+      mode:
+        description: "渲染类型：picture=单帧静帧，animation=整段动画"
+        required: true
+        default: picture
+        type: choice
+        options:
+          - picture
+          - animation
   # push:                   # 如需自动触发，取消注释并配置分支
   #   branches: [ main ]
 
@@ -23,40 +32,55 @@ jobs:
           path: .            # 检出到当前工作目录，保持 ./7z2606、./blender530 等相对路径不变
 
       # =========================================================
-      # 2. 用 7zz 解压 Blender 分片压缩包到 ./blender530
+      # 2. 恢复已解压的 Blender
+      #    key 用 16 个分片的文件内容 hash，分片不变就永远命中缓存
+      # =========================================================
+      - name: 恢复Blender缓存
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ./blender-bin
+          key: blender530-${{ hashFiles('blender530/blender-5.3.0-linux-x64.tar.xz.*') }}
+
+      # =========================================================
+      # 3. 缓存未命中时，用 7zz 解压分片压缩包到 ./blender-bin
+      #    （解压到独立目录，避免把 400MB 分片本身也塞进缓存）
       # =========================================================
       - name: 解压Blender 5.3
+        if: steps.blender-cache.outputs.cache-hit != 'true'
         run: |
           chmod +x ./7z2606/7zz
           # 第一步：合并分片并解压 xz 层
           ./7z2606/7zz x ./blender530/blender-5.3.0-linux-x64.tar.xz.001 \
-            -o./blender530 \
+            -o./blender-bin \
             -y
 
           echo "---- 解压后目录内容 ----"
-          ls -la ./blender530
+          ls -la ./blender-bin
 
           # 第二步：如果出现 .tar 文件，再次解压 tar 层
-          find ./blender530 -maxdepth 1 -type f -name '*.tar' | while read -r tarfile; do
+          find ./blender-bin -maxdepth 1 -type f -name '*.tar' | while read -r tarfile; do
             echo "解压 tar 文件: $tarfile"
-            tar -xf "$tarfile" -C ./blender530
+            tar -xf "$tarfile" -C ./blender-bin
           done
 
-          # 第三步：动态查找 blender 可执行文件
-          BLENDER_BIN=$(find ./blender530 -type f -name blender | head -n 1)
+      # =========================================================
+      # 4. 动态查找 blender 可执行文件（缓存命中/未命中都执行）
+      # =========================================================
+      - name: 定位Blender可执行文件
+        run: |
+          BLENDER_BIN=$(find ./blender-bin -type f -name blender | head -n 1)
           if [ -z "$BLENDER_BIN" ]; then
             echo "未找到 blender 可执行文件，目录树如下："
-            find ./blender530 -maxdepth 3 | head -n 50
+            find ./blender-bin -maxdepth 3 | head -n 50
             exit 1
           fi
-
-          # 解压后可能丢失执行权限，补上
           chmod +x "$BLENDER_BIN"
           echo "找到 blender: $BLENDER_BIN"
           echo "BLENDER_BIN=$BLENDER_BIN" >> "$GITHUB_ENV"
 
       # =========================================================
-      # 3. 从 output.txt 第一行读取输出文件名
+      # 5. 从 output.txt 第一行读取输出文件名
       # =========================================================
       - name: 读取output.txt
         id: prepare
@@ -82,20 +106,31 @@ jobs:
           echo "读取到的输出文件名：$OUTPUT_NAME"
 
       # =========================================================
-      # 4. 用 Blender 进行 CPU Cycles 渲染
+      # 6. 用 Blender 进行 CPU Cycles 渲染
+      #    mode=picture   -> -f 1（只渲第 1 帧）
+      #    mode=animation -> -a（渲染整段动画）
       # =========================================================
       - name: RENDER!!!
         id: render
         run: |
           START_TS=$(date +%s)
           RENDER_START_HUMAN=$(date +'%y%m%d %H:%M:%S')
+          MODE="${{ inputs.mode }}"
+
+          if [ "$MODE" = "animation" ]; then
+            FRAME_ARG="-a"
+            echo "渲染模式：animation（整段动画）"
+          else
+            FRAME_ARG="-f 1"
+            echo "渲染模式：picture（单帧静帧）"
+          fi
 
           if [ "$USE_DEFAULT_OUTPUT" = "true" ]; then
             echo "输出模式：DEFAULT（使用 blend 文件内的输出路径）"
-            "$BLENDER_BIN" -b ./render.blend -E CYCLES -f 1 -- --cycles-device CPU
+            "$BLENDER_BIN" -b ./render.blend -E CYCLES $FRAME_ARG -- --cycles-device CPU
           else
             echo "输出文件：$OUTPUT_NAME"
-            "$BLENDER_BIN" -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" -f 1 -- --cycles-device CPU
+            "$BLENDER_BIN" -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" $FRAME_ARG -- --cycles-device CPU
           fi
 
           END_TS=$(date +%s)
@@ -110,21 +145,31 @@ jobs:
 
           echo "渲染耗时：${HOURS}小时${MINUTES}分${SECONDS}秒"
 
-
+      # =========================================================
+      # 7. DEFAULT 模式下自动查找渲染产物
+      # =========================================================
       - name: Find rendered output for upload
         if: env.USE_DEFAULT_OUTPUT == 'true'
         run: |
-          OUTPUT_FILE=$(find . -type f \( -name '*.png' -o -name '*.exr' -o -name '*.jpg' \) -newer render.blend | head -n 1)
+          if [ "${{ inputs.mode }}" = "animation" ]; then
+            PATTERN=( -name '*.mp4' -o -name '*.mov' -o -name '*.mxf' )
+          else
+            PATTERN=( -name '*.png' -o -name '*.exr' -o -name '*.jpg' )
+          fi
+
+          OUTPUT_FILE=$(find . -type f \( "${PATTERN[@]}" \) -newer render.blend | head -n 1)
           if [ -n "$OUTPUT_FILE" ]; then
             echo "RELEASE_FILE=$OUTPUT_FILE" >> "$GITHUB_ENV"
           fi
+
       # =========================================================
-      # 5. 发布 Release
+      # 8. 发布 Release
+      #    tag = 本次运行的 commit sha + 类型后缀（-pic / -vid）
       # =========================================================
       - name: 发布Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: render-${{ env.RENDER_START_HUMAN }}-${{ github.run_id }}
+          tag_name: ${{ github.sha }}-${{ inputs.mode == 'animation' && 'vid' || 'pic' }}
           name: "${{ env.OUTPUT_NAME }} (${{ env.RENDER_START_HUMAN }})"
           body: |
             Commit ${{ github.sha }}
