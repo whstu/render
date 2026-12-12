@@ -163,12 +163,13 @@ jobs:
           fi
 
       # =========================================================
-      # 8. 发布 Release（tag 直接用本次运行的 commit sha）
+      # 8. 发布 Release
+      #    tag = 本次运行的 commit sha + 类型后缀（-pic / -vid）
       # =========================================================
       - name: 发布Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.sha }}
+          tag_name: ${{ github.sha }}-${{ inputs.mode == 'animation' && 'vid' || 'pic' }}
           name: "${{ env.OUTPUT_NAME }} (${{ env.RENDER_START_HUMAN }})"
           body: |
             Commit ${{ github.sha }}
