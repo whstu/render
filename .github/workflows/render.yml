@@ -13,8 +13,9 @@ on:
           - animation
       frame:
         description: "picture 模式要渲染的帧号（如 5 渲第 5 帧、0 渲第 0 帧）；animation 模式忽略此输入"
-        required: false
-        default: ""
+        required: true
+        default: "0"
+        type: string
   # push:                   # 如需自动触发，取消注释并配置分支
   #   branches: [ main ]
 
@@ -110,9 +111,9 @@ jobs:
           echo "读取到的输出文件名：$OUTPUT_NAME"
 
       # =========================================================
-      # 6. picture 模式下校验帧号输入
-      #    GitHub 的 workflow_dispatch 不支持「按 mode 条件必填」，
-      #    所以在这里强制要求：picture 模式未填 frame 直接失败。
+      # 6. picture 模式下确定并校验渲染帧号
+      #    workflow_dispatch 不支持「按 mode 条件显示输入」，
+      #    所以 frame 常驻、默认 0，picture 时在这里统一取值校验。
       #    注意 0 是合法帧号，不能当成「空值」处理。
       # =========================================================
       - name: 校验渲染帧号
@@ -123,9 +124,9 @@ jobs:
           # 通过 env 传入，避免输入内容被拼进脚本
           RENDER_FRAME=$(printf '%s' "$FRAME_INPUT" | tr -d '[:space:]')
 
+          # 默认值：未填时按第 0 帧处理
           if [ -z "$RENDER_FRAME" ]; then
-            echo "::error::picture 模式必须在触发工作流时填写 frame（渲染帧号），例如 5 表示渲染第 5 帧、0 表示渲染第 0 帧。"
-            exit 1
+            RENDER_FRAME=0
           fi
 
           case "$RENDER_FRAME" in
@@ -206,7 +207,7 @@ jobs:
           name: "${{ env.OUTPUT_NAME }} (${{ env.RENDER_START_HUMAN }})"
           body: |
             Commit ${{ github.sha }}
-            模式：${{ inputs.mode }}${{ inputs.mode == 'picture' && format('（第 {0} 帧）', inputs.frame) || '' }}
+            模式：${{ inputs.mode }}${{ inputs.mode == 'picture' && format('（第 {0} 帧）', env.RENDER_FRAME) || '' }}
             耗时：${{ env.DURATION_TEXT }}
           files: |
             ${{ env.USE_DEFAULT_OUTPUT == 'true' && env.RELEASE_FILE || env.OUTPUT_NAME }}
