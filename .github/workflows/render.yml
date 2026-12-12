@@ -1,16 +1,36 @@
-name: RENDER
+name: RENDER (Multi-Job)
 
+# 目的：突破 GitHub Actions 单个 job 6 小时上限
+# 思路：把动画的帧区间切成若干片，每片一个并行 job，各自只渲一段并上传帧序列 artifact，
+#       最后由一个汇总 job 下载全部帧、用 ffmpeg 合成视频再发 Release。
+#       只要「单片帧数 × 单帧耗时 < 6 小时」，整段动画的总时长就不再受上限约束。
 on:
   workflow_dispatch:        # 手动触发，避免每次 push 都发布 Release
     inputs:
       mode:
-        description: "渲染类型：picture=单帧静帧，animation=整段动画"
+        description: "渲染类型：animation=整段动画（分片并行），picture=单帧静帧"
         required: true
-        default: picture
+        default: animation
         type: choice
         options:
-          - picture
           - animation
+          - picture
+      shard_size:
+        description: "每个 job 渲多少帧（按单帧耗时调整，保证单片 < 6 小时）"
+        required: true
+        default: "24"
+      start_frame:
+        description: "起始帧（0 = 从 blend 自动读取）"
+        required: true
+        default: "0"
+      end_frame:
+        description: "结束帧（0 = 从 blend 自动读取）"
+        required: true
+        default: "0"
+      max_parallel:
+        description: "同时运行的 job 数（免费账户并发上限 20）"
+        required: true
+        default: "20"
   # push:                   # 如需自动触发，取消注释并配置分支
   #   branches: [ main ]
 
@@ -18,23 +38,25 @@ permissions:
   contents: write           # 发布 Release 需要写权限
 
 jobs:
-  render:
+  # =========================================================
+  # 准备阶段：拿 Blender、读场景帧范围/帧率、算出分片矩阵
+  # =========================================================
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+      shard_count: ${{ steps.shards.outputs.shard_count }}
+      start_frame: ${{ steps.scene.outputs.start }}
+      end_frame: ${{ steps.scene.outputs.end }}
+      fps: ${{ steps.scene.outputs.fps }}
 
     steps:
-      # =========================================================
-      # 1. 从 whstu/render 拉取文件
-      # =========================================================
       - name: Checkout whstu/render
         uses: actions/checkout@v4
         with:
           repository: whstu/render
-          path: .            # 检出到当前工作目录，保持 ./7z2606、./blender530 等相对路径不变
+          path: .
 
-      # =========================================================
-      # 2. 恢复已解压的 Blender
-      #    key 用 16 个分片的文件内容 hash，分片不变就永远命中缓存
-      # =========================================================
       - name: 恢复Blender缓存
         id: blender-cache
         uses: actions/cache@v4
@@ -42,137 +64,213 @@ jobs:
           path: ./blender-bin
           key: blender530-${{ hashFiles('blender530/blender-5.3.0-linux-x64.tar.xz.*') }}
 
-      # =========================================================
-      # 3. 缓存未命中时，用 7zz 解压分片压缩包到 ./blender-bin
-      #    （解压到独立目录，避免把 400MB 分片本身也塞进缓存）
-      # =========================================================
       - name: 解压Blender 5.3
         if: steps.blender-cache.outputs.cache-hit != 'true'
         run: |
           chmod +x ./7z2606/7zz
-          # 第一步：合并分片并解压 xz 层
           ./7z2606/7zz x ./blender530/blender-5.3.0-linux-x64.tar.xz.001 \
             -o./blender-bin \
             -y
-
-          echo "---- 解压后目录内容 ----"
-          ls -la ./blender-bin
-
-          # 第二步：如果出现 .tar 文件，再次解压 tar 层
           find ./blender-bin -maxdepth 1 -type f -name '*.tar' | while read -r tarfile; do
             echo "解压 tar 文件: $tarfile"
             tar -xf "$tarfile" -C ./blender-bin
           done
 
-      # =========================================================
-      # 4. 动态查找 blender 可执行文件（缓存命中/未命中都执行）
-      # =========================================================
       - name: 定位Blender可执行文件
         run: |
           BLENDER_BIN=$(find ./blender-bin -type f -name blender | head -n 1)
           if [ -z "$BLENDER_BIN" ]; then
-            echo "未找到 blender 可执行文件，目录树如下："
-            find ./blender-bin -maxdepth 3 | head -n 50
+            echo "未找到 blender 可执行文件"
             exit 1
           fi
           chmod +x "$BLENDER_BIN"
-          echo "找到 blender: $BLENDER_BIN"
           echo "BLENDER_BIN=$BLENDER_BIN" >> "$GITHUB_ENV"
 
-      # =========================================================
-      # 5. 从 output.txt 第一行读取输出文件名
-      # =========================================================
-      - name: 读取output.txt
-        id: prepare
+      # 从 blend 里读 frame_start / frame_end / fps，避免把帧范围写死在 workflow 里
+      - name: 读取场景帧范围与帧率
+        id: scene
         run: |
-          if [ -f ./output.txt ]; then
-            OUTPUT_NAME=$(head -n 1 ./output.txt | tr -d '\r' | xargs)
-          else
-            OUTPUT_NAME="DEFAULT"
+          "$BLENDER_BIN" -b ./render.blend --python-expr \
+            "import bpy; s=bpy.context.scene; print('SCENEINFO', s.frame_start, s.frame_end, s.render.fps, s.render.fps_base)" \
+            > blender_scene.log 2>&1 || true
+          cat blender_scene.log
+
+          LINE=$(grep 'SCENEINFO' blender_scene.log | tail -n 1)
+          if [ -z "$LINE" ]; then
+            echo "无法从 blend 读取帧范围"
+            exit 1
           fi
 
-          if [ -z "$OUTPUT_NAME" ]; then
-            OUTPUT_NAME="DEFAULT"
+          read -r _ FS FE FPS FPSB <<< "$LINE"
+          START="${{ inputs.start_frame }}"
+          END="${{ inputs.end_frame }}"
+
+          if [ "$START" = "0" ]; then START=$FS; fi
+          if [ "$END" = "0" ]; then END=$FE; fi
+          # 静帧模式固定只渲第 1 帧
+          if [ "${{ inputs.mode }}" = "picture" ]; then START=1; END=1; fi
+          if [ "$END" -lt "$START" ]; then
+            echo "帧范围非法：$START - $END"
+            exit 1
           fi
 
-          echo "OUTPUT_NAME=$OUTPUT_NAME" >> "$GITHUB_ENV"
+          if [ "$FPSB" = "1" ]; then FPS_TEXT="$FPS"; else FPS_TEXT="$FPS/$FPSB"; fi
 
-          if [ "$OUTPUT_NAME" = "DEFAULT" ]; then
-            echo "USE_DEFAULT_OUTPUT=true" >> "$GITHUB_ENV"
-          else
-            echo "USE_DEFAULT_OUTPUT=false" >> "$GITHUB_ENV"
+          echo "帧范围：$START - $END，帧率：$FPS_TEXT"
+          {
+            echo "start=$START"
+            echo "end=$END"
+            echo "fps=$FPS_TEXT"
+          } >> "$GITHUB_OUTPUT"
+
+      # 按 shard_size 切帧区间，生成 matrix.include
+      - name: 生成分片矩阵
+        id: shards
+        run: |
+          START="${{ steps.scene.outputs.start }}"
+          END="${{ steps.scene.outputs.end }}"
+          SHARD="${{ inputs.shard_size }}"
+          if [ "$SHARD" -lt 1 ]; then SHARD=1; fi
+
+          MATRIX=""
+          COUNT=0
+          S=$START
+          while [ "$S" -le "$END" ]; do
+            E=$((S + SHARD - 1))
+            if [ "$E" -gt "$END" ]; then E=$END; fi
+            if [ -n "$MATRIX" ]; then MATRIX="$MATRIX,"; fi
+            MATRIX="$MATRIX{\"start\":$S,\"end\":$E}"
+            COUNT=$((COUNT + 1))
+            S=$((E + 1))
+          done
+
+          echo "matrix={\"include\":[$MATRIX]}" >> "$GITHUB_OUTPUT"
+          echo "shard_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "分片数：$COUNT"
+          echo "matrix={\"include\":[$MATRIX]}"
+
+  # =========================================================
+  # 渲染阶段：矩阵并行，一个 job 只渲一个帧区间
+  # =========================================================
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout whstu/render
+        uses: actions/checkout@v4
+        with:
+          repository: whstu/render
+          path: .
+
+      - name: 恢复Blender缓存
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ./blender-bin
+          key: blender530-${{ hashFiles('blender530/blender-5.3.0-linux-x64.tar.xz.*') }}
+
+      - name: 解压Blender 5.3
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x ./7z2606/7zz
+          ./7z2606/7zz x ./blender530/blender-5.3.0-linux-x64.tar.xz.001 \
+            -o./blender-bin \
+            -y
+          find ./blender-bin -maxdepth 1 -type f -name '*.tar' | while read -r tarfile; do
+            echo "解压 tar 文件: $tarfile"
+            tar -xf "$tarfile" -C ./blender-bin
+          done
+
+      - name: 定位Blender可执行文件
+        run: |
+          BLENDER_BIN=$(find ./blender-bin -type f -name blender | head -n 1)
+          if [ -z "$BLENDER_BIN" ]; then
+            echo "未找到 blender 可执行文件"
+            exit 1
           fi
+          chmod +x "$BLENDER_BIN"
+          echo "BLENDER_BIN=$BLENDER_BIN" >> "$GITHUB_ENV"
 
-          echo "读取到的输出文件名：$OUTPUT_NAME"
-
-      # =========================================================
-      # 6. 用 Blender 进行 CPU Cycles 渲染
-      #    mode=picture   -> -f 1（只渲第 1 帧）
-      #    mode=animation -> -a（渲染整段动画）
-      # =========================================================
-      - name: RENDER!!!
-        id: render
+      # 统一输出 PNG 序列（便于分片直接拼接），-s/-e 限制在本次分片内
+      - name: 渲染帧区间 ${{ matrix.start }} - ${{ matrix.end }}
         run: |
           START_TS=$(date +%s)
-          RENDER_START_HUMAN=$(date +'%y%m%d %H:%M:%S')
-          MODE="${{ inputs.mode }}"
-
-          if [ "$MODE" = "animation" ]; then
-            FRAME_ARG="-a"
-            echo "渲染模式：animation（整段动画）"
-          else
-            FRAME_ARG="-f 1"
-            echo "渲染模式：picture（单帧静帧）"
-          fi
-
-          if [ "$USE_DEFAULT_OUTPUT" = "true" ]; then
-            echo "输出模式：DEFAULT（使用 blend 文件内的输出路径）"
-            "$BLENDER_BIN" -b ./render.blend -E CYCLES $FRAME_ARG -- --cycles-device CPU
-          else
-            echo "输出文件：$OUTPUT_NAME"
-            "$BLENDER_BIN" -b ./render.blend -E CYCLES -o "$OUTPUT_NAME" $FRAME_ARG -- --cycles-device CPU
-          fi
-
+          mkdir -p ./frames
+          "$BLENDER_BIN" -b ./render.blend -E CYCLES \
+            -s ${{ matrix.start }} -e ${{ matrix.end }} -a \
+            -o "$PWD/frames/frame_####" -F PNG \
+            -- --cycles-device CPU
           END_TS=$(date +%s)
-          DURATION=$((END_TS - START_TS))
+          echo "本分片耗时：$((END_TS - START_TS)) 秒"
+          ls ./frames | wc -l
 
-          HOURS=$((DURATION / 3600))
-          MINUTES=$(((DURATION % 3600) / 60))
-          SECONDS=$((DURATION % 60))
+      - name: 上传分片帧
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}-${{ matrix.end }}
+          path: frames/
+          if-no-files-found: error
+          retention-days: 7
 
-          echo "DURATION_TEXT=${HOURS}小时${MINUTES}分${SECONDS}秒" >> "$GITHUB_ENV"
-          echo "RENDER_START_HUMAN=$RENDER_START_HUMAN" >> "$GITHUB_ENV"
+  # =========================================================
+  # 汇总阶段：合并全部帧 →（动画）合成视频 → 发 Release
+  # =========================================================
+  publish:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
 
-          echo "渲染耗时：${HOURS}小时${MINUTES}分${SECONDS}秒"
+    steps:
+      - name: 下载所有分片帧
+        uses: actions/download-artifact@v4
+        with:
+          path: frames
+          pattern: frames-*
+          merge-multiple: true
 
-      # =========================================================
-      # 7. DEFAULT 模式下自动查找渲染产物
-      # =========================================================
-      - name: Find rendered output for upload
-        if: env.USE_DEFAULT_OUTPUT == 'true'
+      - name: 核对帧数
         run: |
-          if [ "${{ inputs.mode }}" = "animation" ]; then
-            PATTERN=( -name '*.mp4' -o -name '*.mov' -o -name '*.mxf' )
-          else
-            PATTERN=( -name '*.png' -o -name '*.exr' -o -name '*.jpg' )
+          COUNT=$(ls frames/*.png | wc -l)
+          EXPECT=$(( ${{ needs.prepare.outputs.end_frame }} - ${{ needs.prepare.outputs.start_frame }} + 1 ))
+          echo "收到 $COUNT 帧，期望 $EXPECT 帧"
+          if [ "$COUNT" -ne "$EXPECT" ]; then
+            echo "帧数不匹配，可能某个分片失败"
+            exit 1
           fi
 
-          OUTPUT_FILE=$(find . -type f \( "${PATTERN[@]}" \) -newer render.blend | head -n 1)
-          if [ -n "$OUTPUT_FILE" ]; then
-            echo "RELEASE_FILE=$OUTPUT_FILE" >> "$GITHUB_ENV"
-          fi
+      - name: 合成视频
+        if: inputs.mode == 'animation'
+        run: |
+          ffmpeg -hide_banner -y \
+            -framerate ${{ needs.prepare.outputs.fps }} \
+            -start_number ${{ needs.prepare.outputs.start_frame }} \
+            -i frames/frame_%04d.png \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 \
+            render.mp4
+          ls -la render.mp4
 
-      # =========================================================
-      # 8. 发布 Release
-      #    tag = 本次运行的 commit sha + 类型后缀（-pic / -vid）
-      # =========================================================
-      - name: 发布Release
+      - name: 发布Release（动画）
+        if: inputs.mode == 'animation'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.sha }}-${{ inputs.mode == 'animation' && 'vid' || 'pic' }}
-          name: "${{ env.OUTPUT_NAME }} (${{ env.RENDER_START_HUMAN }})"
+          tag_name: ${{ github.sha }}-vid
+          name: "animation ${{ needs.prepare.outputs.start_frame }}-${{ needs.prepare.outputs.end_frame }}"
           body: |
             Commit ${{ github.sha }}
-            耗时：${{ env.DURATION_TEXT }}
-          files: |
-            ${{ env.USE_DEFAULT_OUTPUT == 'true' && env.RELEASE_FILE || env.OUTPUT_NAME }}
+            帧范围：${{ needs.prepare.outputs.start_frame }} - ${{ needs.prepare.outputs.end_frame }}
+            分片：${{ needs.prepare.outputs.shard_count }} 个 job 并行（每片 ${{ inputs.shard_size }} 帧）
+          files: render.mp4
+
+      - name: 发布Release（静帧）
+        if: inputs.mode == 'picture'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.sha }}-pic
+          name: "picture (frame ${{ needs.prepare.outputs.start_frame }})"
+          body: |
+            Commit ${{ github.sha }}
+          files: frames/frame_0001.png
