@@ -1,3 +1,3 @@
 # render by blender on Github
 
-[![RENDER](https://github.com/whstu/render/actions/workflows/main.yml/badge.svg)](https://github.com/whstu/render/actions/workflows/main.yml)
+[![RENDER](https://github.com/whstu/render/actions/workflows/render.yml/badge.svg)](https://github.com/whstu/render/actions/workflows/render.yml)
