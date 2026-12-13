@@ -1,0 +1,66 @@
+name: VENDOR ffmpeg
+
+# 一次性工作流：把 ffmpeg 构建包提交进仓库的 ./ffmpeg 目录
+# 跑一次之后，RENDER (Multi-Job) 就直接用仓库里的归档，不再联网下载。
+# 归档 62MB（单文件，未超 GitHub 的 100MB 上限，所以不需要像 blender530 那样分片）；
+# 解出来的 ffmpeg 单文件有 180MB，超过上限反而不能直接入库，所以只存压缩包，由 workflow 解压并缓存。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: 已存在则跳过
+        id: check
+        run: |
+          if [ -f ./ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz ]; then
+            echo "仓库里已经有归档，跳过"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载归档
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          mkdir -p ./ffmpeg
+          curl -sSL -o ./ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+          ls -lh ./ffmpeg
+
+      - name: 校验归档
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          SIZE=$(stat -c%s ./ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz)
+          echo "归档大小：$SIZE 字节"
+          if [ "$SIZE" -lt 5000000 ]; then
+            echo "文件太小，下载可能失败"
+            exit 1
+          fi
+          if [ "$SIZE" -gt 95000000 ]; then
+            echo "超过 GitHub 单文件 100MB 上限，必须分片"
+            exit 1
+          fi
+          # 顺手验证归档可用，并打印版本，便于核对
+          tar -xJf ./ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            --strip-components=1 -C /tmp ffmpeg-master-latest-linux64-gpl/bin/ffmpeg
+          chmod +x /tmp/bin/ffmpeg
+          /tmp/bin/ffmpeg -hide_banner -version | head -n 1
+
+      - name: 提交到当前分支
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ./ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz
+          git commit -m "Vendor ffmpeg build archive under ./ffmpeg"
+          git push origin "HEAD:${{ github.ref_name }}"
