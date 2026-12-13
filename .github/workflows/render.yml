@@ -20,9 +20,9 @@ on:
         required: true
         default: "24"
       start_frame:
-        description: "起始帧（0 = 从 blend 自动读取）"
+        description: "起始帧（0 = 从第 0 帧开始；-1 = 跟随 blend 设置）"
         required: true
-        default: "0"
+        default: "-1"
       end_frame:
         description: "结束帧（0 = 从 blend 自动读取）"
         required: true
@@ -105,8 +105,22 @@ jobs:
           START="${{ inputs.start_frame }}"
           END="${{ inputs.end_frame }}"
 
-          if [ "$START" = "0" ]; then START=$FS; fi
-          if [ "$END" = "0" ]; then END=$FE; fi
+          for V in "$START" "$END"; do
+            if ! [[ "$V" =~ ^-?[0-9]+$ ]]; then
+              echo "帧号必须是整数，当前值：[$V]"
+              exit 1
+            fi
+          done
+
+          # start_frame：-1（默认）= 跟随 blend 的 frame_start；0 = 从第 0 帧开始；正数 = 从该帧开始
+          if [ "$START" -lt 0 ]; then
+            START=$FS
+            echo "start_frame 为负，改用 blend 内的起始帧：$START"
+          fi
+          # end_frame：0 = 跟随 blend 的 frame_end；正数 = 渲染到该帧
+          if [ "$END" -eq 0 ]; then
+            END=$FE
+          fi
           # 静帧模式固定只渲第 1 帧
           if [ "${{ inputs.mode }}" = "picture" ]; then START=1; END=1; fi
           if [ "$END" -lt "$START" ]; then
