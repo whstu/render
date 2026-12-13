@@ -1,0 +1,58 @@
+name: VENDOR ffmpeg
+
+# 一次性把 ffmpeg 构建包提交进仓库，让 workflow 不必每次联网下载。
+# 为什么提交的是 tar.xz 而不是二进制：解压后的 ffmpeg 单文件约 180MB，
+# 超过 GitHub 单文件 100MB 的硬限制，只能入库压缩包（约 62MB），
+# 由 render workflow 解压到 ./ffmpeg/ 并缓存解压结果。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "提交到哪个分支"
+        required: true
+        default: render/dev-multi-render
+
+permissions:
+  contents: write
+
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout 目标分支
+        uses: actions/checkout@v4
+        with:
+          repository: whstu/render
+          ref: ${{ inputs.ref }}
+          path: repo
+          fetch-depth: 1
+
+      - name: 下载并提交
+        working-directory: repo
+        run: |
+          URL=https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          mkdir -p ffmpeg
+
+          if [ -f ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz ]; then
+            echo "压缩包已存在，跳过下载"
+          else
+            curl -fL --retry 3 --retry-delay 5 \
+              -o ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz "$URL"
+          fi
+
+          ls -lh ffmpeg
+          sha256sum ffmpeg/*.tar.xz
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ffmpeg
+
+          if git diff --cached --quiet; then
+            echo "没有变化，不创建提交"
+            exit 0
+          fi
+
+          git commit -m "Vendor ffmpeg master linux64 gpl (tar.xz, extracted in workflow)"
+          git push origin HEAD:${{ inputs.ref }}
+          echo "已提交到 ${{ inputs.ref }}"
