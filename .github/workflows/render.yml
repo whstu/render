@@ -236,6 +236,62 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout whstu/render
+        uses: actions/checkout@v4
+        with:
+          repository: whstu/render
+          path: .
+
+      # ffmpeg 二进制 180MB，不能直接入库，所以仓库里放的是压缩包（约 62MB），
+      # 运行时解压到 ./ffmpeg/ 并用 actions/cache 缓存解压结果
+      - name: 恢复ffmpeg缓存
+        id: ffmpeg-cache
+        if: inputs.mode == 'animation'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ./ffmpeg/ffmpeg
+            ./ffmpeg/ffprobe
+          key: ffmpeg-linux64-gpl-${{ hashFiles('ffmpeg/*.tar.xz') || 'upstream-latest' }}
+
+      - name: 准备ffmpeg
+        if: inputs.mode == 'animation' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ./ffmpeg
+          if ls ./ffmpeg/*.tar.xz >/dev/null 2>&1; then
+            echo "使用仓库内的 ffmpeg 压缩包"
+          else
+            echo "仓库内没有压缩包，从 FFmpeg-Builds 下载"
+            curl -fL --retry 3 --retry-delay 5 \
+              -o ./ffmpeg/ffmpeg-master-latest-linux64-gpl.tar.xz \
+              https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          fi
+          ls -lh ./ffmpeg
+
+          TMP=$(mktemp -d)
+          tar -xJf ./ffmpeg/*.tar.xz -C "$TMP"
+          cp "$TMP"/*/bin/ffmpeg ./ffmpeg/ffmpeg
+          cp "$TMP"/*/bin/ffprobe ./ffmpeg/ffprobe
+          chmod +x ./ffmpeg/ffmpeg ./ffmpeg/ffprobe
+          rm -rf "$TMP"
+
+          echo "FFMPEG_BIN=$PWD/ffmpeg/ffmpeg" >> "$GITHUB_ENV"
+          ./ffmpeg/ffmpeg -hide_banner -version | head -n 1
+
+      - name: 校验ffmpeg
+        if: inputs.mode == 'animation'
+        run: |
+          FFMPEG_BIN="$PWD/ffmpeg/ffmpeg"
+          # 缓存还原后可能丢执行位，补一次
+          chmod +x "$FFMPEG_BIN" ./ffmpeg/ffprobe 2>/dev/null || true
+          if [ ! -x "$FFMPEG_BIN" ]; then
+            echo "ffmpeg 不可执行：$FFMPEG_BIN"
+            ls -la ./ffmpeg
+            exit 1
+          fi
+          echo "FFMPEG_BIN=$FFMPEG_BIN" >> "$GITHUB_ENV"
+          "$FFMPEG_BIN" -hide_banner -version | head -n 1
+
       - name: 下载所有分片帧
         uses: actions/download-artifact@v4
         with:
@@ -260,7 +316,7 @@ jobs:
       - name: 合成视频
         if: inputs.mode == 'animation'
         run: |
-          ffmpeg -hide_banner -y \
+          "$FFMPEG_BIN" -hide_banner -y \
             -framerate ${{ needs.prepare.outputs.fps }} \
             -start_number ${{ needs.prepare.outputs.start_frame }} \
             -i frames/frame_%04d.png \
