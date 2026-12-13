@@ -1,11 +1,13 @@
 name: Delete Releases
 
-# Deletes releases in this repository, drafts included, keeping only the newest N.
-# Run it from the Actions tab:
-#   keep          -> how many of the most recent releases to keep (e.g. 5, 0 = delete everything)
-#   confirm_delete -> checkbox, default false; it must be set to true or the run stops with an error
+# Deletes releases in this repository — drafts included — together with the git
+# tags they point to, keeping only the newest N releases (and their tags).
 #
-# Releases are deleted, but the git tags they point to are left untouched.
+# Run it from the Actions tab:
+#   keep           -> how many of the most recent releases to keep (e.g. 5, 0 = delete everything)
+#   confirm_delete -> checkbox, default false; it must be ticked (true) or the run stops
+#
+# Tags that never belonged to a release are left untouched.
 
 on:
   workflow_dispatch:
@@ -16,7 +18,7 @@ on:
         default: "5"
         type: string
       confirm_delete:
-        description: "I understand this deletes releases permanently"
+        description: "I understand this permanently deletes releases and tags"
         required: true
         default: false
         type: boolean
@@ -50,7 +52,7 @@ jobs:
           fi
           echo "Keeping the newest $KEEP release(s)."
 
-      - name: Delete releases
+      - name: Delete releases and tags
         if: ${{ inputs.confirm_delete == true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -59,38 +61,58 @@ jobs:
         run: |
           set -euo pipefail
 
-          tmpdir="$(mktemp -d)"
+          tmp="$(mktemp -d)"
+          api="repos/$REPO"
 
-          # All releases, drafts included, newest first.
+          # Every release, drafts included, newest first.
           gh api --paginate -H "Accept: application/vnd.github+json" \
-            "repos/$REPO/releases?per_page=100" \
-            | jq -s 'add // [] | sort_by(.created_at) | reverse' > "$tmpdir/releases.json"
+            "$api/releases?per_page=100" \
+            | jq -s 'add // [] | sort_by(.created_at) | reverse' > "$tmp/releases.json"
 
-          total="$(jq 'length' "$tmpdir/releases.json")"
-          echo "Found $total release(s) (drafts included), keeping the newest $KEEP."
-
-          if (( total <= KEEP )); then
-            echo "Nothing to delete." >> "$GITHUB_STEP_SUMMARY"
-            echo "Found $total release(s); nothing to delete."
-            exit 0
-          fi
+          total="$(jq 'length' "$tmp/releases.json")"
+          echo "Found $total release(s) (drafts included); keeping the newest $KEEP."
 
           jq -r --argjson keep "$KEEP" \
             '.[$keep:][] | [.id, .tag_name, (.draft | tostring), .created_at] | @tsv' \
-            "$tmpdir/releases.json" > "$tmpdir/to_delete.tsv"
+            "$tmp/releases.json" > "$tmp/to_delete.tsv"
 
-          echo "| Release | Draft | Created |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -s "$tmp/to_delete.tsv" ]; then
+            echo "Found $total release(s); nothing to delete." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
 
-          deleted=0
+          {
+            echo "| Release | Draft | Tag deleted | Created |"
+            echo "| --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          releases_deleted=0
+          tags_deleted=0
+
           while IFS=$'\t' read -r id tag draft created; do
-            [ -z "$id" ] && continue
-            echo "Deleting release '$tag' (id=$id, draft=$draft, created=$created)"
-            gh api -X DELETE "repos/$REPO/releases/$id"
-            echo "| $tag | $draft | $created |" >> "$GITHUB_STEP_SUMMARY"
-            deleted=$((deleted + 1))
-          done < "$tmpdir/to_delete.tsv"
+            [ -z "${id:-}" ] && continue
 
-          echo "Deleted $deleted release(s); kept the newest $KEEP."
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Deleted **$deleted** release(s), kept the newest **$KEEP**." >> "$GITHUB_STEP_SUMMARY"
+            echo "Deleting release '$tag' (id=$id, draft=$draft, created=$created)"
+            gh api -X DELETE "$api/releases/$id" < /dev/null
+            releases_deleted=$((releases_deleted + 1))
+
+            tag_state="skipped"
+            if [ -n "$tag" ]; then
+              encoded="$(jq -rn --arg t "$tag" '$t | @uri')"
+              if gh api -X DELETE "$api/git/refs/tags/$encoded" < /dev/null > /dev/null 2>&1; then
+                echo "Deleted tag '$tag'"
+                tags_deleted=$((tags_deleted + 1))
+                tag_state="yes"
+              else
+                echo "Tag '$tag' not found (draft without tag?) — nothing to delete"
+                tag_state="no"
+              fi
+            fi
+
+            echo "| $tag | $draft | $tag_state | $created |" >> "$GITHUB_STEP_SUMMARY"
+          done < "$tmp/to_delete.tsv"
+
+          {
+            echo ""
+            echo "Deleted **$releases_deleted** release(s) and **$tags_deleted** tag(s); kept the newest **$KEEP**."
+          } >> "$GITHUB_STEP_SUMMARY"
