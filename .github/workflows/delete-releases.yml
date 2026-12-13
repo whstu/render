@@ -1,0 +1,96 @@
+name: Delete Releases
+
+# Deletes releases in this repository, drafts included, keeping only the newest N.
+# Run it from the Actions tab:
+#   keep          -> how many of the most recent releases to keep (e.g. 5, 0 = delete everything)
+#   confirm_delete -> checkbox, default false; it must be set to true or the run stops with an error
+#
+# Releases are deleted, but the git tags they point to are left untouched.
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: "How many of the most recent releases to keep (0 = delete all)"
+        required: true
+        default: "5"
+        type: string
+      confirm_delete:
+        description: "I understand this deletes releases permanently"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: delete-releases
+  cancel-in-progress: false
+
+jobs:
+  delete-releases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check confirmation checkbox
+        if: ${{ inputs.confirm_delete != true }}
+        run: |
+          echo "::error::The 'confirm_delete' checkbox is false. Tick it (set it to true) before running this workflow."
+          exit 1
+
+      - name: Validate input
+        if: ${{ inputs.confirm_delete == true }}
+        env:
+          KEEP: ${{ inputs.keep }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$KEEP" =~ ^[0-9]+$ ]]; then
+            echo "::error::'keep' must be a non-negative integer, got '$KEEP'."
+            exit 1
+          fi
+          echo "Keeping the newest $KEEP release(s)."
+
+      - name: Delete releases
+        if: ${{ inputs.confirm_delete == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          KEEP: ${{ inputs.keep }}
+        run: |
+          set -euo pipefail
+
+          tmpdir="$(mktemp -d)"
+
+          # All releases, drafts included, newest first.
+          gh api --paginate -H "Accept: application/vnd.github+json" \
+            "repos/$REPO/releases?per_page=100" \
+            | jq -s 'add // [] | sort_by(.created_at) | reverse' > "$tmpdir/releases.json"
+
+          total="$(jq 'length' "$tmpdir/releases.json")"
+          echo "Found $total release(s) (drafts included), keeping the newest $KEEP."
+
+          if (( total <= KEEP )); then
+            echo "Nothing to delete." >> "$GITHUB_STEP_SUMMARY"
+            echo "Found $total release(s); nothing to delete."
+            exit 0
+          fi
+
+          jq -r --argjson keep "$KEEP" \
+            '.[$keep:][] | [.id, .tag_name, (.draft | tostring), .created_at] | @tsv' \
+            "$tmpdir/releases.json" > "$tmpdir/to_delete.tsv"
+
+          echo "| Release | Draft | Created |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+
+          deleted=0
+          while IFS=$'\t' read -r id tag draft created; do
+            [ -z "$id" ] && continue
+            echo "Deleting release '$tag' (id=$id, draft=$draft, created=$created)"
+            gh api -X DELETE "repos/$REPO/releases/$id"
+            echo "| $tag | $draft | $created |" >> "$GITHUB_STEP_SUMMARY"
+            deleted=$((deleted + 1))
+          done < "$tmpdir/to_delete.tsv"
+
+          echo "Deleted $deleted release(s); kept the newest $KEEP."
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deleted **$deleted** release(s), kept the newest **$KEEP**." >> "$GITHUB_STEP_SUMMARY"
