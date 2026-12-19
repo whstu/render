@@ -210,17 +210,38 @@ jobs:
           chmod +x "$BLENDER_BIN"
           echo "BLENDER_BIN=$BLENDER_BIN" >> "$GITHUB_ENV"
 
-      # 关键：-f / -a 是"立即开始渲染"的开关，-o / -F / -s / -e 必须全部写在它前面，
-      # 否则 Blender 会用 blend 文件里自带的输出路径，帧就落到别处去了。
+      # Blender 5.3 在 Linux 上默认改用 Vulkan 后端，启动时就要建一个 GPU 上下文。
+      # GitHub runner 既没有 Vulkan 驱动，也没有 libEGL，于是回落 EGL 时直接 abort：
+      #   gpu.vulkan | WARNING Unable to initialize a Vulkan 1.1 instance.
+      #   Couldn't open libEGL.so.1: ... No such file or directory  → 退出码 134
+      # 所以先补齐软渲染（llvmpipe）需要的 EGL/GL 运行库，再把后端固定成 opengl。
+      - name: 安装无头渲染所需的图形库
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri \
+            libglu1-mesa libxi6 libxxf86vm1 libxfixes3 libxrender1 \
+            libxkbcommon0 libsm6
+
+      # 关键（参数顺序）：-o / -F / -s / -e / --gpu-backend 必须全部写在 -a 前面，
+      # 因为 -a 是「立即开始渲染」的开关，写在它后面的参数 Blender 不会再处理，
+      # 帧就会落到 blend 自带的输出路径，GPU 后端也不会生效。
+      # Cycles 的渲染设备不放在 -- 之后：-- 之后的附加参数在 -a 前不会被消费，
+      # 改用 --python-expr 在开渲之前把设备设死成 CPU。
       - name: 渲染帧区间 ${{ matrix.start }} - ${{ matrix.end }}
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: "llvmpipe"
         run: |
           START_TS=$(date +%s)
           mkdir -p ./frames
-          "$BLENDER_BIN" -b ./render.blend -E CYCLES \
+          "$BLENDER_BIN" -b ./render.blend \
+            --python-expr "import bpy; s=bpy.context.scene; s.cycles.device='CPU'; print('CYCLES_DEVICE', s.cycles.device)" \
+            -E CYCLES \
+            --gpu-backend opengl \
             -s ${{ matrix.start }} -e ${{ matrix.end }} \
             -o "$PWD/frames/frame_####" -F PNG \
-            -a \
-            -- --cycles-device CPU
+            -a
           END_TS=$(date +%s)
           echo "本分片耗时：$((END_TS - START_TS)) 秒"
 
